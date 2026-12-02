@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, x25519
 
 # Extra PSA key usage flags
 PSA_KEY_USAGE_EXPORT = 0x01
@@ -433,6 +433,59 @@ def is_valid_hexa_code(string):
         return False
 
 
+KEY_PAIR_TYPES = {
+    PsaKeyType.ECC_KEY_PAIR_SECP_R1: ec.EllipticCurvePrivateKey,
+    PsaKeyType.ECC_KEY_PAIR_TWISTED_EDWARDS: ed25519.Ed25519PrivateKey,
+    PsaKeyType.ECC_KEY_PAIR_MONTGOMERY: x25519.X25519PrivateKey,
+}
+
+
+def public_key_raw_bytes(key_data: bytes) -> bytes:
+    """Return the PSA export format of the public key in a PEM public or private key"""
+    try:
+        public_key = serialization.load_pem_public_key(key_data)
+    except ValueError:
+        # it seems it is not public key, so lets try with private
+        private_key = serialization.load_pem_private_key(key_data, password=None)
+        public_key = private_key.public_key()
+    if isinstance(public_key, ec.EllipticCurvePublicKey):
+        # SECP-R1 public keys are exported in the uncompressed point format
+        return public_key.public_bytes(
+            serialization.Encoding.X962,
+            serialization.PublicFormat.UncompressedPoint,
+        )
+    # Twisted Edwards and Montgomery keys support the raw encoding
+    return public_key.public_bytes_raw()
+
+
+def private_key_raw_bytes(attributes: PlatformKeyAttributes, key_data: bytes) -> bytes:
+    """Return the PSA export format of the private key in a PEM private key"""
+    try:
+        private_key = serialization.load_pem_private_key(key_data, password=None)
+    except ValueError as e:
+        raise ValueError(f"Key type {attributes.key_type.name} needs a PEM private key: {e}") from e
+
+    expected_class = KEY_PAIR_TYPES[attributes.key_type]
+    if not isinstance(private_key, expected_class):
+        raise ValueError(
+            f"Key type {attributes.key_type.name} needs a {expected_class.__name__}, "
+            f"but the PEM file holds a {type(private_key).__name__}"
+        )
+
+    if isinstance(private_key, ec.EllipticCurvePrivateKey):
+        if private_key.curve.key_size != attributes.key_bits:
+            raise ValueError(
+                f"The PEM file holds a {private_key.curve.key_size}-bit key, "
+                f"but --key-bits is {attributes.key_bits}"
+            )
+        # SECP-R1 private keys are the big-endian private scalar
+        return private_key.private_numbers().private_value.to_bytes(
+            math.ceil(attributes.key_bits / 8), "big"
+        )
+    # Ed25519 and X25519 private keys support the raw encoding
+    return private_key.private_bytes_raw()
+
+
 def generate_attr_file(
     attributes: PlatformKeyAttributes,
     key_value: str | None = None,
@@ -458,21 +511,10 @@ def generate_attr_file(
         value = f"0x{key}"
     elif key_from_file:
         key_data = key_from_file.read()
-        try:
-            public_key = serialization.load_pem_public_key(key_data)
-        except ValueError:
-            # it seems it is not public key, so lets try with private
-            private_key = serialization.load_pem_private_key(key_data, password=None)
-            public_key = private_key.public_key()
-        if isinstance(public_key, ec.EllipticCurvePublicKey):
-            # SECP-R1 public keys are exported in the uncompressed point format
-            raw = public_key.public_bytes(
-                serialization.Encoding.X962,
-                serialization.PublicFormat.UncompressedPoint,
-            )
+        if attributes.key_type in KEY_PAIR_TYPES:
+            raw = private_key_raw_bytes(attributes, key_data)
         else:
-            # Twisted Edwards and Montgomery keys support the raw encoding
-            raw = public_key.public_bytes_raw()
+            raw = public_key_raw_bytes(key_data)
         value = f"0x{raw.hex()}"
     else:
         raise RuntimeError(
@@ -498,7 +540,7 @@ if __name__ == "__main__":
         "to a JSON file compatible with nRF Util. "
         "The script also supports reading key from a PEM file in some cases. "
         "Key source can be a RAW key using the `--key` argument, a randomly generated key "
-        "using the `--trng-key` argument, or a public key that can be read from a PEM file. "
+        "using the `--trng-key` argument, or a key that can be read from a PEM file. "
         "All three options are mutually exclusive.",
         allow_abbrev=False,
     )
@@ -601,7 +643,9 @@ if __name__ == "__main__":
 
     key_source_group.add_argument(
         "--key-from-file",
-        help="(Experimental) Read a key from a PEM file",
+        help="(Experimental) Read a key from a PEM file. For ECC key pair types, the file must "
+        "hold a private key and its private key is written. For ECC public key types, the "
+        "file can hold a public or a private key and its public key is written.",
         type=argparse.FileType(mode="rb"),
     )
 
