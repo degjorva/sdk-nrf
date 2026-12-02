@@ -4300,6 +4300,18 @@ The time returned by :ref:`lib_date_time` library becomes incorrect after one we
 Security
 ========
 
+.. rst-class:: v3-4-2 v3-4-1 v3-4-0 v3-3-5 v3-3-4 v3-3-3 v3-3-2 v3-3-1 v3-3-0 v3-2-6 v3-2-5 v3-2-4 v3-2-3 v3-2-2 v3-2-1 v3-2-0
+
+NCSDK-42854: The :ref:`generate_psa_key_attributes_script` writes the public key for ECC key pairs read from a PEM file
+  When you use the ``--key-from-file`` option with an ``ECC_KEY_PAIR_*`` key type, the script writes the public key from the PEM file instead of the private key.
+  The provisioned key is wrong, and no error is reported.
+  For Ed25519 and X25519 key pairs, the device uses the public key as the private key.
+  ECC public key types are not affected.
+
+  **Workaround:** Pass the private key with the ``--key`` option as a HEX string.
+  For secp256r1 and secp384r1 key pairs, use the big-endian private scalar.
+  For Ed25519 and X25519 key pairs, use the 32-byte raw private key.
+
 .. rst-class:: v3-4-2 v3-4-1 v3-4-0 v3-3-5 v3-3-4 v3-3-3 v3-3-2 v3-3-1 v3-3-0
 
 NCSDK-38476: Montgomery curve (X25519 and X448) scalar blinding is disabled when the :kconfig:option:`CONFIG_CRACEN_LITE_ECC_COUNTERMEASURES_EXTENDED` Kconfig option is enabled
