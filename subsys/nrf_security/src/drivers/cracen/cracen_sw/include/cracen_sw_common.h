@@ -23,8 +23,8 @@
 #include <psa/crypto.h>
 #include <sxsymcrypt/keyref.h>
 
-/** Number of AES blocks the stream helpers in this file run per CRACEN job. Each helper
- * call needs 16 bytes of stack per block, for the keystream or the CBC output.
+/** Number of AES blocks cracen_sw_cbc_mac_update() runs per CRACEN job. Each call needs
+ * 16 bytes of stack per block for the CBC output.
  */
 #define CRACEN_SW_AES_BATCH_BLOCKS 8
 
@@ -119,10 +119,11 @@ psa_status_t cracen_sw_aes_cbc_blocks(struct sxblkcipher *blkciph, const struct 
 
 /** @brief AES-CTR encryption or decryption of a byte stream.
  *
- * Uses up the buffered keystream block first, then runs whole blocks with up to
- * CRACEN_SW_AES_BATCH_BLOCKS blocks per CRACEN job, and buffers the keystream of
- * a final partial block for the next call. The counter wraps modulo the size of
- * its field. CRACEN must be reserved by the caller, as for
+ * Uses up the buffered keystream block first, then runs whole blocks as hardware
+ * AES-CTR jobs straight between @p input and @p output, each ending before the
+ * 16-bit CRACEN counter wraps, and buffers the keystream of a final partial block
+ * for the next call. The counter wraps modulo the size of its field, which must be
+ * at least 16 bits. CRACEN must be reserved by the caller, as for
  * cracen_sw_aes_primitive().
  *
  * @param blkciph Block cipher struct.

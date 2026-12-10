@@ -11,11 +11,33 @@
 #include <sxsymcrypt/internal.h>
 #include <cracen/statuscodes.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/sys/__assert.h>
 #include <cracen/common.h>
 #include <cracen_sw_common.h>
 #include <nrf_security_mem_helpers.h>
 
 LOG_MODULE_DECLARE(cracen, CONFIG_CRACEN_LOG_LEVEL);
+
+/* Blocks the 16-bit CRACEN counter runs through before it wraps */
+#define CTR_HW_COUNTER_BLOCKS 0x10000u
+
+/* Runs a created block cipher job over length bytes on a reserved CRACEN */
+static psa_status_t run_job(struct sxblkcipher *blkciph, const uint8_t *input, uint8_t *output,
+			    size_t length)
+{
+	int sx_status = sx_blkcipher_crypt(blkciph, input, length, output);
+
+	if (sx_status != SX_OK) {
+		return silex_statuscodes_to_psa(sx_status);
+	}
+
+	sx_status = sx_blkcipher_run(blkciph);
+	if (sx_status != SX_OK) {
+		return silex_statuscodes_to_psa(sx_status);
+	}
+
+	return silex_statuscodes_to_psa(sx_blkcipher_wait(blkciph));
+}
 
 /* One AES job on a reserved CRACEN, ECB or, when iv is set, CBC */
 static psa_status_t aes_job(struct sxblkcipher *blkciph, const struct sxkeyref *key,
@@ -37,17 +59,7 @@ static psa_status_t aes_job(struct sxblkcipher *blkciph, const struct sxkeyref *
 		return silex_statuscodes_to_psa(sx_status);
 	}
 
-	sx_status = sx_blkcipher_crypt(blkciph, input, length, output);
-	if (sx_status != SX_OK) {
-		return silex_statuscodes_to_psa(sx_status);
-	}
-
-	sx_status = sx_blkcipher_run(blkciph);
-	if (sx_status != SX_OK) {
-		return silex_statuscodes_to_psa(sx_status);
-	}
-
-	return silex_statuscodes_to_psa(sx_blkcipher_wait(blkciph));
+	return run_job(blkciph, input, output, length);
 }
 
 /* Single-shot AES-ECB of whole blocks, reserving CRACEN for the call */
@@ -168,16 +180,60 @@ static psa_status_t ctr_keystream(struct sxblkcipher *blkciph, const struct sxke
 		       num_blocks * SX_BLKCIPHER_AES_BLK_SZ);
 }
 
+/* Adds value to the big-endian counter field counter[start_pos..15], modulo its size */
+static void add_counter_be(uint8_t *counter, size_t counter_start_pos, size_t value)
+{
+	for (size_t i = SX_BLKCIPHER_AES_BLK_SZ; i > counter_start_pos && value != 0; i--) {
+		value += counter[i - 1];
+		counter[i - 1] = (uint8_t)value;
+		value >>= 8;
+	}
+}
+
+/* Whole blocks of AES-CTR as single-part hardware jobs straight between the buffers.
+ * The CRACEN counter has 16 bits and wraps without a carry, so each job ends where the
+ * low 16 bits of the counter would wrap, and the carry is added here between jobs.
+ */
+static psa_status_t ctr_blocks(struct sxblkcipher *blkciph, const struct sxkeyref *key,
+			       uint8_t *counter, size_t counter_start_pos, const uint8_t *input,
+			       uint8_t *output, size_t num_blocks)
+{
+	while (num_blocks > 0) {
+		size_t low16 = ((size_t)counter[SX_BLKCIPHER_AES_BLK_SZ - 2] << 8) |
+			       counter[SX_BLKCIPHER_AES_BLK_SZ - 1];
+		size_t job_blocks = MIN(num_blocks, CTR_HW_COUNTER_BLOCKS - low16);
+		size_t job_length = job_blocks * SX_BLKCIPHER_AES_BLK_SZ;
+		int sx_status = sx_blkcipher_create_aesctr_enc(blkciph, key, counter);
+		psa_status_t status;
+
+		if (sx_status != SX_OK) {
+			return silex_statuscodes_to_psa(sx_status);
+		}
+		status = run_job(blkciph, input, output, job_length);
+		if (status != PSA_SUCCESS) {
+			return status;
+		}
+		add_counter_be(counter, counter_start_pos, job_blocks);
+		input += job_length;
+		output += job_length;
+		num_blocks -= job_blocks;
+	}
+
+	return PSA_SUCCESS;
+}
+
 psa_status_t cracen_sw_ctr_xor(struct sxblkcipher *blkciph, const struct sxkeyref *key,
 			       uint8_t *counter, size_t counter_start_pos, uint8_t *keystream,
 			       size_t *keystream_offset, const uint8_t *input, uint8_t *output,
 			       size_t length)
 {
-	/* Keystream for whole blocks, in words so it is aligned for xor_keystream() */
-	uint32_t workmem[CRACEN_SW_AES_BATCH_BLOCKS * SX_BLKCIPHER_AES_BLK_SZ / sizeof(uint32_t)];
 	size_t used = MIN(length, SX_BLKCIPHER_AES_BLK_SZ - *keystream_offset);
+	size_t num_blocks;
 	/* Not PSA_ERROR_CORRUPTION_DETECTED, as a call within the buffered keystream runs no job */
 	psa_status_t status = PSA_SUCCESS;
+
+	/* The counter field covers at least the low 16 bits the hardware counts */
+	__ASSERT_NO_MSG(counter_start_pos <= SX_BLKCIPHER_AES_BLK_SZ - 2);
 
 	xor_keystream(output, input, &keystream[*keystream_offset], used);
 	*keystream_offset += used;
@@ -185,33 +241,27 @@ psa_status_t cracen_sw_ctr_xor(struct sxblkcipher *blkciph, const struct sxkeyre
 	output += used;
 	length -= used;
 
-	while (length >= SX_BLKCIPHER_AES_BLK_SZ) {
-		size_t num_blocks = MIN(length / SX_BLKCIPHER_AES_BLK_SZ,
-					CRACEN_SW_AES_BATCH_BLOCKS);
-		size_t bytes = num_blocks * SX_BLKCIPHER_AES_BLK_SZ;
-
-		status = ctr_keystream(blkciph, key, counter, counter_start_pos,
-				       (uint8_t *)workmem, num_blocks);
+	num_blocks = length / SX_BLKCIPHER_AES_BLK_SZ;
+	if (num_blocks > 0) {
+		status = ctr_blocks(blkciph, key, counter, counter_start_pos, input, output,
+				    num_blocks);
 		if (status != PSA_SUCCESS) {
-			goto exit;
+			return status;
 		}
-		xor_keystream(output, input, (uint8_t *)workmem, bytes);
-		input += bytes;
-		output += bytes;
-		length -= bytes;
+		input += num_blocks * SX_BLKCIPHER_AES_BLK_SZ;
+		output += num_blocks * SX_BLKCIPHER_AES_BLK_SZ;
+		length -= num_blocks * SX_BLKCIPHER_AES_BLK_SZ;
 	}
 
 	if (length > 0) {
 		status = ctr_keystream(blkciph, key, counter, counter_start_pos, keystream, 1);
 		if (status != PSA_SUCCESS) {
-			goto exit;
+			return status;
 		}
 		xor_keystream(output, input, keystream, length);
 		*keystream_offset = length;
 	}
 
-exit:
-	safe_memzero(workmem, sizeof(workmem));
 	return status;
 }
 
