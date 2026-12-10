@@ -20,6 +20,7 @@
 #include <sxsymcrypt/keyref.h>
 #include <zephyr/kernel.h>
 #include <nrf_security_mutexes.h>
+#include <nrf_security_mem_helpers.h>
 #include <string.h>
 
 #ifdef CONFIG_CRACEN_HW_VERSION_LITE
@@ -130,40 +131,52 @@ static int trng_get_entropy(uint8_t *dst, size_t num_trng_bytes)
 	return SX_OK;
 }
 
+/** @brief Number of DRBG output blocks per CRACEN job in cracen_get_random(). */
+#define CTR_DRBG_BATCH_BLOCKS 8
+#define CTR_DRBG_BATCH_SZ     (CTR_DRBG_BATCH_BLOCKS * SX_BLKCIPHER_AES_BLK_SZ)
+
+/**
+ * @brief Encrypt V+1 to V+num_blocks into out with one CRACEN job, advancing V.
+ *
+ * CRACEN must be reserved by the caller.
+ */
+static int ctr_drbg_blocks(uint8_t *out, size_t num_blocks)
+{
+	int sx_status;
+
+	for (size_t i = 0; i < num_blocks; i++) {
+		cracen_be_add(prng.V, SX_BLKCIPHER_AES_BLK_SZ, 1);
+		memcpy(&out[i * SX_BLKCIPHER_AES_BLK_SZ], prng.V, SX_BLKCIPHER_AES_BLK_SZ);
+	}
+
+	/* In place: each block is fetched before its result is pushed */
+	sx_status = sx_blkcipher_ecb_simple(prng.key, sizeof(prng.key), out,
+					    num_blocks * SX_BLKCIPHER_AES_BLK_SZ, out,
+					    num_blocks * SX_BLKCIPHER_AES_BLK_SZ);
+	if (sx_status == SX_OK) {
+		prng.reseed_counter += num_blocks;
+	}
+
+	return sx_status;
+}
+
 /**
  *  Implementation of the CTR_DRBG_Update process as described in NIST.SP.800-90Ar1
- *  with ctr_len equal to blocklen.
+ *  with ctr_len equal to blocklen. CRACEN must be reserved by the caller.
  */
-static psa_status_t ctr_drbg_update(uint8_t *data)
+static psa_status_t ctr_drbg_update_reserved(uint8_t *data)
 {
 	int sx_status;
 
 	ALIGN_ON_STACK(uint8_t, temp, CRACEN_ENTROPY_AND_NONCE_SIZE, CRACEN_STACK_BUF_ALIGN);
 
-	size_t temp_length = 0;
 	_Static_assert(CRACEN_ENTROPY_AND_NONCE_SIZE % SX_BLKCIPHER_AES_BLK_SZ == 0, "");
 
-	sx_status = sx_hw_reserve(NULL, SX_HW_RESERVE_DEFAULT);
+	sx_status = ctr_drbg_blocks(temp, CRACEN_ENTROPY_AND_NONCE_SIZE / SX_BLKCIPHER_AES_BLK_SZ);
 	if (sx_status != SX_OK) {
+		safe_memzero(temp, CRACEN_ENTROPY_AND_NONCE_SIZE);
 		return silex_statuscodes_to_psa(sx_status);
 	}
-
-	while (temp_length < CRACEN_ENTROPY_AND_NONCE_SIZE) {
-		cracen_be_add(prng.V, SX_BLKCIPHER_AES_BLK_SZ, 1);
-
-		sx_status = sx_blkcipher_ecb_simple(prng.key, sizeof(prng.key), prng.V,
-						    sizeof(prng.V), temp + temp_length,
-						    SX_BLKCIPHER_AES_BLK_SZ);
-
-		if (sx_status != SX_OK) {
-			sx_hw_release(NULL);
-			return silex_statuscodes_to_psa(sx_status);
-		}
-		temp_length += SX_BLKCIPHER_AES_BLK_SZ;
-		prng.reseed_counter++;
-	}
-
-	sx_hw_release(NULL);
 
 	if (data) {
 		cracen_xorbytes(temp, data, CRACEN_ENTROPY_AND_NONCE_SIZE);
@@ -171,8 +184,24 @@ static psa_status_t ctr_drbg_update(uint8_t *data)
 
 	memcpy(prng.key, temp, sizeof(prng.key));
 	memcpy(prng.V, temp + sizeof(prng.key), sizeof(prng.V));
+	safe_memzero(temp, CRACEN_ENTROPY_AND_NONCE_SIZE);
 
 	return PSA_SUCCESS;
+}
+
+static psa_status_t ctr_drbg_update(uint8_t *data)
+{
+	psa_status_t status;
+	int sx_status = sx_hw_reserve(NULL, SX_HW_RESERVE_DEFAULT);
+
+	if (sx_status != SX_OK) {
+		return silex_statuscodes_to_psa(sx_status);
+	}
+
+	status = ctr_drbg_update_reserved(data);
+	sx_hw_release(NULL);
+
+	return status;
 }
 
 /* Instantiation of CTR_DRBG without derivation function. */
@@ -282,33 +311,30 @@ psa_status_t cracen_get_random(cracen_prng_context_t *context, uint8_t *output, 
 		return silex_statuscodes_to_psa(sx_status);
 	}
 
+	ALIGN_ON_STACK(uint8_t, temp, CTR_DRBG_BATCH_SZ, CRACEN_STACK_BUF_ALIGN);
+
 	while (len_left > 0) {
-		size_t cur_len = MIN(len_left, SX_BLKCIPHER_AES_BLK_SZ);
+		size_t num_blocks =
+			MIN(DIV_ROUND_UP(len_left, SX_BLKCIPHER_AES_BLK_SZ), CTR_DRBG_BATCH_BLOCKS);
+		size_t cur_len = MIN(len_left, num_blocks * SX_BLKCIPHER_AES_BLK_SZ);
 
-		ALIGN_ON_STACK(uint8_t, temp, SX_BLKCIPHER_AES_BLK_SZ, CRACEN_STACK_BUF_ALIGN);
-
-		cracen_be_add(prng.V, SX_BLKCIPHER_AES_BLK_SZ, 1);
-		sx_status = sx_blkcipher_ecb_simple(prng.key, sizeof(prng.key), prng.V,
-						    sizeof(prng.V), temp, SX_BLKCIPHER_AES_BLK_SZ);
-
+		sx_status = ctr_drbg_blocks(temp, num_blocks);
 		if (sx_status != SX_OK) {
-			sx_hw_release(NULL);
-			nrf_security_mutex_unlock(cracen_prng_trng_mutex);
-			return silex_statuscodes_to_psa(sx_status);
+			psa_status = silex_statuscodes_to_psa(sx_status);
+			goto exit;
 		}
 
-		for (size_t i = 0; i < cur_len; i++) {
-			output[i] = temp[i];
-		}
-
+		memcpy(output, temp, cur_len);
 		len_left -= cur_len;
 		output += cur_len;
-		prng.reseed_counter++;
 	}
 
-	sx_hw_release(NULL);
+	/* The update runs in the same reservation as the output blocks */
+	psa_status = ctr_drbg_update_reserved(NULL);
 
-	psa_status = ctr_drbg_update(NULL);
+exit:
+	safe_memzero(temp, CTR_DRBG_BATCH_SZ);
+	sx_hw_release(NULL);
 	nrf_security_mutex_unlock(cracen_prng_trng_mutex);
 	return psa_status;
 }
