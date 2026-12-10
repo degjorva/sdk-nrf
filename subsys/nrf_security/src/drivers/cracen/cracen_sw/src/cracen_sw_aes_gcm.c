@@ -55,29 +55,44 @@ static bool is_tag_length_valid(size_t tag_length)
 	       (tag_length == GCM_SPECIAL_TAG_SIZE_1) || (tag_length == GCM_SPECIAL_TAG_SIZE_2);
 }
 
-/** GHASH_H(X1 || X2 || ... || Xm) = Ym
- *  Note: the current implementation follows NIST SP800-38D,
- *  no Shoup's tables are used now
+/* Absorbs one block into the GHASH state: Y = (Y ^ X) * H */
+static void ghash_absorb(cracen_sw_gcm_context_t *gcm_ctx, const uint8_t *block)
+{
+	cracen_xorbytes(gcm_ctx->ghash_block, block, SX_BLKCIPHER_AES_BLK_SZ);
+	gcm_ext_mult(gcm_ctx->h_table, gcm_ctx->ghash_block, gcm_ctx->ghash_block);
+}
+
+/** GHASH_H(X1 || X2 || ... || Xm) = Ym, over a byte stream. A partial block is kept in
+ *  operation->unprocessed_input for the next call (NIST SP800-38D).
  */
 static void calc_gcm_ghash(cracen_aead_operation_t *operation, const uint8_t *input,
 			   size_t input_len)
 {
 	cracen_sw_gcm_context_t *gcm_ctx = &operation->sw_gcm_ctx;
-	uint8_t result[SX_BLKCIPHER_AES_BLK_SZ] = {};
 
-	for (size_t i = 0; i < input_len; i++) {
-		operation->unprocessed_input[operation->unprocessed_input_bytes++] = input[i];
-		if (operation->unprocessed_input_bytes == SX_BLKCIPHER_AES_BLK_SZ) {
-			/** The size of the input data chunk of GHASH algorithm
-			 * is expected to be multiple of block size (NIST SP800-38D)
-			 */
-			cracen_xorbytes(gcm_ctx->ghash_block, operation->unprocessed_input,
-					SX_BLKCIPHER_AES_BLK_SZ);
-			gcm_ext_mult(gcm_ctx->h_table, gcm_ctx->ghash_block, result);
-			memcpy(gcm_ctx->ghash_block, result, SX_BLKCIPHER_AES_BLK_SZ);
-			operation->unprocessed_input_bytes = 0;
+	if (operation->unprocessed_input_bytes > 0) {
+		size_t fill = MIN(input_len,
+				  SX_BLKCIPHER_AES_BLK_SZ - operation->unprocessed_input_bytes);
+
+		memcpy(&operation->unprocessed_input[operation->unprocessed_input_bytes], input,
+		       fill);
+		operation->unprocessed_input_bytes += fill;
+		input += fill;
+		input_len -= fill;
+		if (operation->unprocessed_input_bytes < SX_BLKCIPHER_AES_BLK_SZ) {
+			return;
 		}
+		ghash_absorb(gcm_ctx, operation->unprocessed_input);
+		operation->unprocessed_input_bytes = 0;
 	}
+
+	for (; input_len >= SX_BLKCIPHER_AES_BLK_SZ; input_len -= SX_BLKCIPHER_AES_BLK_SZ) {
+		ghash_absorb(gcm_ctx, input);
+		input += SX_BLKCIPHER_AES_BLK_SZ;
+	}
+
+	memcpy(operation->unprocessed_input, input, input_len);
+	operation->unprocessed_input_bytes = input_len;
 }
 
 static psa_status_t setup(cracen_aead_operation_t *operation, enum cipher_operation dir,
