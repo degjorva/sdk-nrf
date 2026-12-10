@@ -9,6 +9,7 @@
 #include <psa/crypto_values.h>
 #include <stdbool.h>
 #include <string.h>
+#include <sxsymcrypt/aead.h>
 #include <sxsymcrypt/aes.h>
 #include <sxsymcrypt/internal.h>
 #include <sxsymcrypt/keyref.h>
@@ -36,6 +37,11 @@
 #define CCM_AAD_MARKER1			0xFEu
 /* Longest AAD length encoding: the two markers and a 32-bit length */
 #define CCM_AAD_LEN_ENC_MAX_SZ		6u
+/* The CRACEN counter has 16 bits and wraps without a carry, and single-part CCM numbers the
+ * data blocks from 1, so a single-part job is correct for up to 0xFFFF data blocks. Longer data,
+ * and AD of the same size or more, run on the software path.
+ */
+#define CCM_HW_MAX_SZ			(0xFFFFu * SX_BLKCIPHER_AES_BLK_SZ)
 
 static bool is_nonce_length_valid(size_t nonce_length)
 {
@@ -90,6 +96,69 @@ static size_t encode_ccm_ad_length(uint8_t *output, size_t ad_length)
 	output[1] = CCM_AAD_MARKER1;
 	cracen_sw_encode_value_be(output + 2, 4, ad_length, 4);
 	return 6;
+}
+
+/* Single-part CCM as one CRACEN job. For decryption, tag is the expected tag; for
+ * encryption, it receives the computed one.
+ */
+static psa_status_t hw_crypt(cracen_aead_operation_t *operation, const uint8_t *ad,
+			     size_t ad_length, const uint8_t *input, size_t length, uint8_t *output,
+			     uint8_t *tag)
+{
+	/* B0, the encoded AD length and the start of the AD, up to a block boundary. The
+	 * hardware takes them as AD, and pads each AD descriptor to a whole block, so only the
+	 * last one may end inside a block.
+	 */
+	uint8_t header[2 * SX_BLKCIPHER_AES_BLK_SZ];
+	size_t header_length;
+	size_t ad_head;
+	int sx_status;
+
+	format_ccm_b0(header, operation->nonce_length, operation->nonce, length, ad_length,
+		      operation->tag_size);
+	header_length = SX_BLKCIPHER_AES_BLK_SZ +
+			encode_ccm_ad_length(&header[SX_BLKCIPHER_AES_BLK_SZ], ad_length);
+	ad_head = MIN(ad_length, (sizeof(header) - header_length) % SX_BLKCIPHER_AES_BLK_SZ);
+	memcpy(&header[header_length], ad, ad_head);
+	header_length += ad_head;
+	ad += ad_head;
+	ad_length -= ad_head;
+
+	sx_status = sx_hw_reserve(&operation->ctx.dma, SX_HW_RESERVE_CM_ENABLED);
+	if (sx_status != SX_OK) {
+		return silex_statuscodes_to_psa(sx_status);
+	}
+
+	if (operation->dir == CRACEN_DECRYPT) {
+		sx_status = sx_aead_create_aesccm_dec(&operation->ctx, &operation->keyref,
+						      operation->nonce, operation->nonce_length,
+						      operation->tag_size, length);
+	} else {
+		sx_status = sx_aead_create_aesccm_enc(&operation->ctx, &operation->keyref,
+						      operation->nonce, operation->nonce_length,
+						      operation->tag_size, length);
+	}
+	if (sx_status == SX_OK) {
+		sx_status = sx_aead_feed_aad(&operation->ctx, header, header_length);
+	}
+	if (sx_status == SX_OK && ad_length > 0) {
+		sx_status = sx_aead_feed_aad(&operation->ctx, ad, ad_length);
+	}
+	if (sx_status == SX_OK && length > 0) {
+		sx_status = sx_aead_crypt(&operation->ctx, input, length, output);
+	}
+	if (sx_status == SX_OK) {
+		sx_status = (operation->dir == CRACEN_DECRYPT)
+				    ? sx_aead_verify_tag(&operation->ctx, tag)
+				    : sx_aead_produce_tag(&operation->ctx, tag);
+	}
+	if (sx_status == SX_OK) {
+		sx_status = sx_aead_wait(&operation->ctx);
+	}
+
+	sx_hw_release(&operation->ctx.dma);
+	safe_memzero(header, sizeof(header));
+	return silex_statuscodes_to_psa(sx_status);
 }
 
 static psa_status_t setup(cracen_aead_operation_t *operation, enum cipher_operation dir,
@@ -462,6 +531,14 @@ psa_status_t cracen_sw_aes_ccm_encrypt(const psa_key_attributes_t *attributes,
 	if (status != PSA_SUCCESS) {
 		goto exit;
 	}
+	if (plaintext_length <= CCM_HW_MAX_SZ && additional_data_length <= CCM_HW_MAX_SZ) {
+		status = hw_crypt(&operation, additional_data, additional_data_length, plaintext,
+				  plaintext_length, ciphertext, ciphertext + plaintext_length);
+		if (status == PSA_SUCCESS) {
+			*ciphertext_length = plaintext_length + operation.tag_size;
+		}
+		goto exit;
+	}
 	if (additional_data_length > 0) {
 		status = cracen_sw_aes_ccm_update_ad(&operation, additional_data,
 						     additional_data_length);
@@ -531,6 +608,15 @@ psa_status_t cracen_sw_aes_ccm_decrypt(const psa_key_attributes_t *attributes,
 	cracen_sw_aes_ccm_set_lengths(&operation, additional_data_length, *plaintext_length);
 	status = cracen_sw_aes_ccm_set_nonce(&operation, nonce, nonce_length);
 	if (status != PSA_SUCCESS) {
+		goto exit;
+	}
+	if (*plaintext_length <= CCM_HW_MAX_SZ && additional_data_length <= CCM_HW_MAX_SZ) {
+		status = hw_crypt(&operation, additional_data, additional_data_length, ciphertext,
+				  *plaintext_length, plaintext, tag_buffer);
+		if (status != PSA_SUCCESS) {
+			safe_memzero(plaintext, *plaintext_length);
+			*plaintext_length = 0;
+		}
 		goto exit;
 	}
 	if (additional_data_length > 0) {
